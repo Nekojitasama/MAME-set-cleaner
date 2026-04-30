@@ -1,9 +1,20 @@
+param(
+    [string]$RepertoireRomsMAME,
+    [ValidateSet('1','2','3')]
+    [string]$MenuChoice
+)
+
 # Variables de configuration
-$RepertoireRomsMAME = Read-Host 'Entrez le chemin du dossier contenant les ROMs MAME à nettoyer'
+if (-not $PSBoundParameters.ContainsKey('RepertoireRomsMAME') -or [string]::IsNullOrWhiteSpace($RepertoireRomsMAME)) {
+    $RepertoireRomsMAME = Read-Host 'Entrez le chemin du dossier contenant les ROMs MAME à nettoyer'
+}
+
 $ListeRomsSelectionneesAvantSuppression = @(
     'nom_rom1.zip'
     'nom_rom2.zip'
 )
+
+$MenuChoiceFromParam = if ($PSBoundParameters.ContainsKey('MenuChoice')) { $MenuChoice } else { $null }
 
 function Get-LatestDatArchive {
     param(
@@ -41,6 +52,10 @@ function Download-CategoryZip {
         [Parameter()]
         [string]$DestinationFolder = $env:TEMP
     )
+
+    if ([string]::IsNullOrWhiteSpace($DestinationFolder)) {
+        $DestinationFolder = [System.IO.Path]::GetTempPath()
+    }
 
     $zipName = "pS_category_$NumericVersion.zip"
     $destinationPath = Join-Path -Path $DestinationFolder -ChildPath $zipName
@@ -92,6 +107,7 @@ function Get-CasinoCardsFromCategoryIni {
     )
 
     $games = @()
+    $sections = @()
     $currentSection = $null
 
     Get-Content -Path $CategoryIniPath | ForEach-Object {
@@ -106,6 +122,10 @@ function Get-CasinoCardsFromCategoryIni {
         }
 
         if ($currentSection -eq 'Casino / Cards' -or $currentSection -imatch '^Gambling') {
+            if (-not ($sections -contains $currentSection)) {
+                $sections += $currentSection
+            }
+
             if ($line -match '^([^=]+)=(.*)$') {
                 $key = $Matches[1].Trim()
                 $value = $Matches[2].Trim()
@@ -122,7 +142,10 @@ function Get-CasinoCardsFromCategoryIni {
         }
     }
 
-    return $games | Select-Object -Unique
+    return [PSCustomObject]@{
+        Games = $games | Select-Object -Unique
+        Sections = $sections | Sort-Object -Unique
+    }
 }
 
 function Get-RomItemsToDelete {
@@ -151,11 +174,20 @@ function Get-RomItemsToDelete {
 function Confirm-Deletion {
     param(
         [Parameter(Mandatory)]
-        [string[]]$Paths
+        [string[]]$Paths,
+        [Parameter()]
+        [string[]]$Categories = @()
     )
 
     Write-Host "`nLes $($Paths.Count) fichiers suivants seront supprimés :"
     $Paths | ForEach-Object { Write-Host " - $_" }
+
+    if ($Categories) {
+        Write-Host "`nCes $($Paths.Count) jeux sont issus des catégories suivantes :"
+        $Categories | ForEach-Object { Write-Host " - $_" }
+        Write-Host 'Voulez-vous les supprimer de votre set de ROMs ?'
+    }
+
     $answer = Read-Host 'Confirmez-vous le nettoyage ? (O/N)'
     return $answer.Trim().ToLower() -in @('o', 'oui', 'y', 'yes')
 }
@@ -183,14 +215,18 @@ try {
     $categoryZipPath = Download-CategoryZip -NumericVersion $archiveInfo.NumericVersion
     Write-Host "Dernier ZIP complémentaire récupéré : $(Split-Path -Leaf $categoryZipPath)"
 
-    $categoryExtractRoot = Join-Path -Path $env:TEMP -ChildPath "MAME_Category_Extract_$($archiveInfo.NumericVersion)"
+    $tempPath = if ([string]::IsNullOrWhiteSpace($env:TEMP)) { [System.IO.Path]::GetTempPath() } else { $env:TEMP }
+    $categoryExtractRoot = Join-Path -Path $tempPath -ChildPath "MAME_Category_Extract_$($archiveInfo.NumericVersion)"
     Extract-ZipArchive -ZipPath $categoryZipPath -ExtractFolder $categoryExtractRoot | Out-Null
     Write-Host "ZIP extrait dans : $categoryExtractRoot"
 
     $categoryIniPath = Get-CategoryIniFilePath -ExtractRoot $categoryExtractRoot
     Write-Host "Fichier category.ini trouvé : $categoryIniPath"
 
-    $casinoCategoryGames = Get-CasinoCardsFromCategoryIni -CategoryIniPath $categoryIniPath
+    $casinoCategoryInfo = Get-CasinoCardsFromCategoryIni -CategoryIniPath $categoryIniPath
+    $casinoCategoryGames = $casinoCategoryInfo.Games
+    $casinoCategorySections = $casinoCategoryInfo.Sections
+
     Write-Host "Jeux sous [Casino / Cards] :"
     if ($casinoCategoryGames) {
         $casinoCategoryGames | ForEach-Object { Write-Host "- $_" }
@@ -208,7 +244,11 @@ while ($true) {
     Write-Host "1) Supprimer les jeux de machines de casino"
     Write-Host "2) Lister les ROMs sélectionnées avant suppression"
     Write-Host "3) Quitter"
-    $Choix = Read-Host 'Entrez le numéro de l’option'
+    if ($MenuChoiceFromParam) {
+        $Choix = $MenuChoiceFromParam
+    } else {
+        $Choix = Read-Host 'Entrez le numéro de l’option'
+    }
 
     switch ($Choix) {
         '1' {
@@ -243,7 +283,7 @@ while ($true) {
                 continue
             }
 
-            if (Confirm-Deletion -Paths $itemsToDelete) {
+            if (Confirm-Deletion -Paths $itemsToDelete -Categories $casinoCategorySections) {
                 Remove-RomItems -Paths $itemsToDelete
                 Write-Host "Suppression terminée : $($itemsToDelete.Count) éléments supprimés."
             } else {
@@ -265,5 +305,9 @@ while ($true) {
             Write-Host 'Option non valide. Veuillez choisir un numéro valide.'
             continue
         }
+    }
+
+    if ($MenuChoiceFromParam) {
+        break
     }
 }
